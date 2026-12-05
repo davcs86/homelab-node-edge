@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+# Consistent headscale, Authelia, lldap and tenant database snapshots -> tar -> age -> local{% if backup_remote_enabled %} + rsync to the home backup host{% endif %}.
+set -euo pipefail
+umask 077
+
+stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+vol_root=/var/lib/docker/volumes
+out_dir=/var/backups/edge
+archive="$out_dir/edge-$stamp.tar.age"
+work="$(mktemp -d)"
+trap 'rm -rf "$work" "${snap:-}"; if [ -n "${mnt:-}" ]; then rmdir "$mnt"; fi' EXIT
+snap="$(mktemp -d)"
+chmod 0711 "$snap"
+mnt="$(mktemp -d /run/edge-backup.XXXXXX)"
+chmod 0755 "$mnt"
+
+mkdir -p "$out_dir" "$work/headscale"
+
+# SQLite online backup API: consistent under concurrent writes, WAL included.
+sqlite3 "$vol_root/edge_headscale-data/_data/db.sqlite" ".backup '$work/headscale/db.sqlite'"
+sqlite3 "$work/headscale/db.sqlite" 'PRAGMA integrity_check;' | grep -qx ok
+cp "$vol_root/edge_headscale-data/_data/noise_private.key" "$work/headscale/"
+cp "$vol_root/edge_headscale-data/_data/derp_server_private.key" "$work/headscale/"
+cp {{ edge_root }}/headscale/config.yaml {{ edge_root }}/headscale/policy.hujson {{ edge_root }}/headscale/extra-records.json "$work/headscale/"
+
+# As the app's uid ($4) with no capabilities: a root sqlite3 would create -wal/-shm the app cannot open.
+# The app's uid cannot traverse Docker's 0710/0701 dirs, so it reaches _data through a private bind mount.
+snapshot_as_app() {
+  local src_dir="$vol_root/$1/_data" dir
+  test -f "$src_dir/$2" || { echo "$3 database missing: $src_dir/$2" >&2; exit 1; }
+  dir="$(mktemp -d "$snap/XXXXXX")"
+  chown "$4:$4" "$dir"
+  # shellcheck disable=SC2016  # $1-$5 expand in the inner sh
+  unshare --mount --propagation private -- sh -c 'mount --bind "$1" "$2" && exec setpriv --reuid="$5" --regid="$5" --clear-groups sqlite3 "$2/$4" ".backup '\''$3/$4'\''"' sh "$src_dir" "$mnt" "$dir" "$2" "$4"
+  sqlite3 "$dir/$2" 'PRAGMA integrity_check;' | grep -qx ok
+  mkdir -p "$work/$3"
+  mv "$dir/$2" "$work/$3/"
+  rmdir "$dir"
+}
+snapshot_as_app edge_authelia-data db.sqlite3 authelia 10001
+snapshot_as_app edge_lldap-data users.db lldap 10001
+{% for b in edge_tenant_model.backups %}
+snapshot_as_app {{ b.volume }} {{ b.file }} {{ b.tenant }} {{ b.uid }}
+{% endfor %}
+
+( cd "$work" && find headscale authelia lldap{% for t in edge_tenant_model.backups | map(attribute='tenant') | unique %} {{ t }}{% endfor %} -type f -print0 | sort -z | xargs -0 sha256sum > MANIFEST.sha256 )
+tar -C "$work" -cf - . | age -R /etc/edge-backup/recipients.txt -o "$archive.partial"
+mv "$archive.partial" "$archive"
+sha256sum "$archive" | sed "s#$out_dir/##" > "$archive.sha256"
+
+{% if backup_remote_enabled %}
+rsync -a --chmod=F600 -e "ssh -i /etc/edge-backup/id_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes \
+  -o UserKnownHostsFile=/etc/edge-backup/known_hosts -o StrictHostKeyChecking={{ 'yes' if backup_host_known_hosts | default('') else 'accept-new' }}" \
+  "$archive" "$archive.sha256" "{{ backup_remote_user }}@{{ backup_tailnet_host }}:{{ backup_remote_path }}/"
+{% endif %}
+
+find "$out_dir" -name 'edge-*.tar.age*' -mtime +{{ backup_local_retention_days }} -delete
+echo "backup ok: $archive"

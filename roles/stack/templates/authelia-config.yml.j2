@@ -1,0 +1,148 @@
+# {{ ansible_managed }}
+# No plaintext secret here: Authelia expands its env templates only with X_AUTHELIA_CONFIG_FILTERS='template' set.
+server:
+  address: 'tcp://0.0.0.0:9091/'
+  disable_healthcheck: true
+  endpoints:
+    rate_limits:
+{% for name in ['token', 'revocation', 'userinfo', 'introspection', 'pushed_authorization_request'] %}
+      openid_connect_{{ name }}:
+        buckets:
+          - period: 1m
+            requests: {{ ratelimit.authelia_backchannel.events }}
+{% endfor %}
+
+identity_validation:
+  reset_password:
+    jwt_lifespan: 1h
+    jwt_secret: '{% raw %}{{ env "EDGE_RESET_PASSWORD_JWT_SECRET" }}{% endraw %}'
+  elevated_session:
+    require_second_factor: true
+
+authentication_backend:
+  ldap:
+    implementation: lldap
+    address: 'ldap://lldap:3890'
+    base_dn: '{{ lldap_base_dn }}'
+    users_filter: '(&({username_attribute}={input})(objectClass=person)(memberOf=cn=sso_people,ou=groups,{{ lldap_base_dn }}))'
+    user: 'uid={{ authelia_ldap_bind_user }},ou=people,{{ lldap_base_dn }}'
+    password: '{% raw %}{{ env "EDGE_LDAP_BIND_PASSWORD" }}{% endraw %}'
+
+access_control:
+  default_policy: deny
+  rules:
+    - domain: '{{ authelia_public_hostname }}'
+      policy: two_factor
+      subject: 'group:sso_people'
+
+session:
+  secret: '{% raw %}{{ env "EDGE_SESSION_SECRET" }}{% endraw %}'
+  cookies:
+    - domain: '{{ public_zone }}'
+      authelia_url: 'https://{{ authelia_public_hostname }}'
+      name: authelia_session
+      expiration: 1h
+      inactivity: 15m
+      remember_me: 720h
+
+regulation:
+  modes: [user]
+  max_retries: 3
+  find_time: 2m
+  ban_time: 5m
+
+storage:
+  encryption_key: '{% raw %}{{ env "EDGE_STORAGE_ENCRYPTION_KEY" }}{% endraw %}'
+  local:
+    path: /data/db.sqlite3
+
+certificates_directory: /config/certs
+
+notifier:
+  disable_startup_check: true
+  smtp:
+    address: 'submission://{{ sso_smtp.address }}:{{ sso_smtp.port }}'
+    username: {{ sso_smtp.username }}
+    password: '{% raw %}{{ env "EDGE_SMTP_PASSWORD" }}{% endraw %}'
+    sender: '{{ sso_smtp.sender }}'
+    tls:
+      server_name: '{{ sso_smtp.tls_server_name }}'
+      minimum_version: TLS1.2
+
+identity_providers:
+  oidc:
+    hmac_secret: '{% raw %}{{ env "EDGE_OIDC_HMAC_SECRET" }}{% endraw %}'
+    jwks:
+      - algorithm: RS256
+        key: {{ '{{ env "EDGE_OIDC_JWKS_KEY_B64" | b64dec | mindent 10 "|" | msquote }}' }}
+    lifespans:
+      access_token: 1h
+      refresh_token: 720h
+{% if edge_tenant_model.lifespans %}
+      custom:
+{% for name, lifespan in edge_tenant_model.lifespans.items() %}
+        {{ name }}:
+{% for key, value in lifespan.items() %}
+          {{ key }}: {{ value }}
+{% endfor %}
+{% endfor %}
+{% endif %}
+{% set groups_kinds = edge_tenant_model.oidc_clients | selectattr('groups') | map(attribute='kind') | list %}
+    claims_policies:
+      web:
+        id_token: [email, preferred_username]
+{% if 'web' in groups_kinds %}
+      web_groups:
+        id_token: [email, preferred_username, groups]
+{% endif %}
+{% if 'mcp' in groups_kinds %}
+      mcp_groups:
+        access_token: [groups]
+{% endif %}
+    authorization_policies:
+{% for group in sso_groups + edge_tenant_model.sso_groups if group != 'sso_people' %}
+      {{ group }}:
+        default_policy: deny
+        rules:
+          - policy: two_factor
+            subject: 'group:{{ group }}'
+{% endfor %}
+    clients:
+{# Only a tenant manifest asks for the groups claim. #}
+{# Values are JSON strings; Authelia's text/template pass reads this file first, so a brace is \u007b. #}
+{% macro oidc_client(client, groups=false) %}
+      - client_id: '{{ client.id }}'
+        authorization_policy: '{{ client.group }}'
+        consent_mode: explicit
+        require_pkce: true
+        pkce_challenge_method: S256
+{% if client.kind == 'web' %}
+        public: false
+        client_secret: '{{ edge_secrets[client.key] }}'
+        token_endpoint_auth_method: client_secret_basic
+        redirect_uris: [{{ client.redirect_uri | to_json | replace('{', '\\u007b') }}]
+        scopes: [openid, profile, email{{ ', groups' if groups else '' }}]
+        grant_types: [authorization_code]
+        claims_policy: web{{ '_groups' if groups else '' }}
+{% else %}
+        public: true
+        token_endpoint_auth_method: none
+        redirect_uris: ['https://claude.ai/api/mcp/auth_callback', 'https://claude.com/api/mcp/auth_callback']
+        scopes: {{ (client.scopes + (['groups'] if groups else [])) | to_json | replace('{', '\\u007b') }}
+        audience: [{{ client.audience | to_json | replace('{', '\\u007b') }}]
+        requested_audience_mode: implicit
+        access_token_signed_response_alg: RS256
+        grant_types: [authorization_code, refresh_token]
+        response_types: [code]   # offline_access without it is deprecated in 4.39.28 (a future error)
+{% if client.lifespan is defined %}
+        lifespan: '{{ client.lifespan }}'
+{% endif %}
+{% if groups %}
+        claims_policy: mcp_groups
+{% endif %}
+{% endif %}
+{% endmacro %}
+{% for client in authelia_oidc_clients %}
+{{ oidc_client(client) }}{% endfor %}
+{% for client in edge_tenant_model.oidc_clients %}
+{{ oidc_client(client, client.groups) }}{% endfor %}

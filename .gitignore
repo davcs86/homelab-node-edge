@@ -1,0 +1,19 @@
+# Decrypted material must never be committed; SOPS files are *.sops.yaml.
+*.dec
+*.dec.*
+*.agekey
+*.key
+!*.sops.*
+.vault*
+.env
+.env.*
+
+# Tooling
+.venv/
+venv/
+__pycache__/
+*.retry
+.ansible/
+collections/ansible_collections/
+.cache/
+.DS_Store

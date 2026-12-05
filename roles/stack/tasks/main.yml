@@ -1,0 +1,748 @@
+---
+- name: Stack directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ edge_root }}", mode: "0750"}
+    - {path: "{{ edge_root }}/headscale", mode: "0755"}
+    - {path: "{{ edge_root }}/caddy", mode: "0750"}
+    - {path: "{{ edge_root }}/caddyfile", mode: "0755"}
+    - {path: "{{ edge_root }}/ntfy", mode: "0750"}
+    - {path: "{{ edge_root }}/gatus", mode: "0750"}
+    - {path: "{{ edge_root }}/authelia", mode: "0750"}
+    - {path: "{{ edge_root }}/authelia/config", mode: "0755"}
+    - {path: "{{ edge_root }}/authelia/config/certs", mode: "0755"}
+    - {path: "{{ edge_root }}/lldap", mode: "0750"}
+    - {path: /var/log/caddy, mode: "0750"}
+  loop_control:
+    label: "{{ item.path }}"
+
+# ---------- headscale ----------
+- name: Headscale config
+  ansible.builtin.template:
+    src: headscale-config.yaml.j2
+    dest: "{{ edge_root }}/headscale/config.yaml"
+    mode: "0644"
+  notify: Restart headscale
+
+# The "tests" block is CI-only: headscale re-runs it on every reload and would reject updates
+# while tagged nodes are still missing (fresh tailnet, node rebuilt, etc.).
+- name: Render policy without its tests block
+  ansible.builtin.command: python3 {{ playbook_dir }}/../scripts/hujson2json.py {{ instance_policy_file }} --drop tests
+  delegate_to: localhost
+  become: false
+  register: _policy_json
+  changed_when: false
+  check_mode: false
+
+- name: Headscale policy
+  ansible.builtin.copy:
+    dest: "{{ edge_root }}/headscale/policy.hujson"
+    content: "{{ _policy_json.stdout }}\n"
+    mode: "0644"
+  notify: Reload headscale policy
+
+- name: Seed extra DNS records file (filled in once the edge has a tailnet address)
+  ansible.builtin.copy:
+    dest: "{{ edge_root }}/headscale/extra-records.json"
+    content: "[]\n"
+    mode: "0644"
+    force: false
+
+# ---------- Caddy ----------
+- name: Caddy build context
+  ansible.builtin.copy:
+    src: caddy/Dockerfile
+    dest: "{{ edge_root }}/caddy/Dockerfile"
+    mode: "0644"
+
+- name: Caddy secrets
+  ansible.builtin.copy:
+    dest: "{{ edge_root }}/caddy/caddy.env"
+    content: "DESEC_TOKEN={{ edge_secrets.desec_token }}\n"
+    mode: "0600"
+  no_log: true
+  notify: Restart caddy
+
+# ---------- ntfy ----------
+- name: Ntfy config
+  ansible.builtin.template:
+    src: ntfy-server.yml.j2
+    dest: "{{ edge_root }}/ntfy/server.yml"
+    mode: "0640"
+  no_log: true
+  notify: Restart ntfy
+
+# ---------- Gatus ----------
+- name: Gatus config
+  ansible.builtin.template:
+    src: gatus-config.yaml.j2
+    dest: "{{ edge_root }}/gatus/config.yaml"
+    mode: "0644"
+  notify: Restart gatus
+
+- name: Gatus secrets
+  ansible.builtin.copy:
+    dest: "{{ edge_root }}/gatus/gatus.env"
+    content: |
+      NTFY_TOKEN={{ edge_secrets.ntfy_alerts_token }}
+      HEARTBEAT_BACKUP_TOKEN={{ edge_secrets.gatus_heartbeat_backup_token }}
+      {% if pgbackrest_repo_enabled %}
+      HEARTBEAT_PGBACKREST_TOKEN={{ edge_secrets.gatus_heartbeat_pgbackrest_token }}
+      {% endif %}
+      {% for m in edge_monitors if m.kind | default('') == 'heartbeat' %}
+      {{ m.env }}={{ edge_secrets[m.key] }}
+      {% endfor %}
+    mode: "0600"
+  no_log: true
+  notify: Restart gatus
+
+# ---------- SSO (Authelia, lldap) ----------
+# Not hidden: its message names tenants and keys only, and stops the play before lldap changes.
+- name: The LDAP tenants' secrets are in edge.sops.yaml
+  ansible.builtin.assert:
+    that:
+      - edge_secrets[item.key] is defined
+      - edge_secrets[item.key] is string
+      - (edge_secrets[item.key] is match('-----BEGIN ')) if item.pem else (edge_secrets[item.key] | length > 0)
+    fail_msg: >-
+      LDAP tenant(s) {{ item.tenants | join(', ') }}: edge.sops.yaml lacks {{ item.key }}, or it is empty or not a PEM;
+      run the init-secrets workflow (fill-missing) first, then deploy again
+    quiet: true
+  loop: "{{ edge_tenant_model.ldaps.required if edge_tenant_model.ldaps else [] }}"
+  loop_control:
+    label: "{{ item.key }}"
+
+# fail_msg may name a key, never a value.
+- name: SSO secrets and configuration
+  no_log: true
+  block:
+    - name: SSO secrets are present and fit a single-quoted env line
+      ansible.builtin.assert:
+        that:
+          - edge_secrets[item.key] is defined
+          - edge_secrets[item.key] is string
+          - edge_secrets[item.key] | length > 0
+          - "\"'\" not in edge_secrets[item.key]"
+          - "'\\\\' not in edge_secrets[item.key]"
+          - "'\\r' not in edge_secrets[item.key]"
+          - "'\\n' not in edge_secrets[item.key]"
+        fail_msg: "edge.sops.yaml: {{ item.key }} is missing, empty, or holds a quote, backslash or line break"
+        quiet: true
+      loop:
+        - {key: authelia_session_secret}
+        - {key: authelia_storage_encryption_key}
+        - {key: authelia_reset_password_jwt_secret}
+        - {key: authelia_oidc_hmac_secret}
+        - {key: authelia_ldap_bind_password}
+        - {key: lldap_jwt_secret}
+        - {key: lldap_key_seed}
+        - {key: lldap_admin_password}
+
+    # Each hash sits inside a single-quoted YAML scalar of configuration.yml.
+    - name: OIDC client hashes are present and fit a single-quoted line
+      ansible.builtin.assert:
+        that:
+          - edge_secrets[item.key] is defined
+          - edge_secrets[item.key] is string
+          - edge_secrets[item.key] | length > 0
+          - "\"'\" not in edge_secrets[item.key]"
+          - "'\\\\' not in edge_secrets[item.key]"
+          - "'\\r' not in edge_secrets[item.key]"
+          - "'\\n' not in edge_secrets[item.key]"
+        fail_msg: "edge.sops.yaml: {{ item.key }} is missing, empty, or holds a quote, backslash or line break"
+        quiet: true
+      loop: "{{ (authelia_oidc_clients + edge_tenant_model.oidc_clients) | selectattr('key', 'defined') | list }}"
+
+    - name: Authelia's JWKS key is a PKCS#8 PEM
+      ansible.builtin.assert:
+        that:
+          - edge_secrets.authelia_oidc_jwks_key is defined
+          - edge_secrets.authelia_oidc_jwks_key is string
+          - edge_secrets.authelia_oidc_jwks_key is match('-----BEGIN PRIVATE KEY-----\n')
+        fail_msg: "edge.sops.yaml: authelia_oidc_jwks_key is missing or not a PKCS#8 PEM private key"
+        quiet: true
+
+    - name: The SMTP CA is a PEM certificate
+      ansible.builtin.assert:
+        that:
+          - sso_smtp.ca_crt is defined
+          - sso_smtp.ca_crt is string
+          - sso_smtp.ca_crt is match('-----BEGIN CERTIFICATE-----')
+        fail_msg: "sso_smtp.ca_crt is missing or not a PEM certificate"
+        quiet: true
+
+    # The sender sits inside a single-quoted YAML scalar of configuration.yml.
+    - name: Authelia's sender fits a single-quoted line
+      ansible.builtin.assert:
+        that:
+          - sso_smtp.sender is defined
+          - sso_smtp.sender is string
+          - "\"'\" not in sso_smtp.sender"
+          - "'\\\\' not in sso_smtp.sender"
+          - "'\\r' not in sso_smtp.sender"
+          - "'\\n' not in sso_smtp.sender"
+        fail_msg: "sso_smtp.sender is missing or holds a quote, backslash or line break"
+        quiet: true
+
+    - name: Authelia's SMTP password fits a single-quoted env line
+      ansible.builtin.assert:
+        that:
+          - sso_smtp.password is defined
+          - sso_smtp.password is string
+          - sso_smtp.password | length > 0
+          - "\"'\" not in sso_smtp.password"
+          - "'\\\\' not in sso_smtp.password"
+          - "'\\r' not in sso_smtp.password"
+          - "'\\n' not in sso_smtp.password"
+        fail_msg: "sso_smtp.password is missing, empty, or holds a quote, backslash or line break"
+        quiet: true
+
+    # 4.39.28 reads only the X_AUTHELIA_CONFIG_FILTERS name; with any other every env template stays literal.
+    - name: Authelia environment
+      ansible.builtin.copy:
+        dest: "{{ edge_root }}/authelia/authelia.env"
+        content: |
+          X_AUTHELIA_CONFIG_FILTERS='template'
+          EDGE_SESSION_SECRET='{{ edge_secrets.authelia_session_secret }}'
+          EDGE_STORAGE_ENCRYPTION_KEY='{{ edge_secrets.authelia_storage_encryption_key }}'
+          EDGE_RESET_PASSWORD_JWT_SECRET='{{ edge_secrets.authelia_reset_password_jwt_secret }}'
+          EDGE_OIDC_HMAC_SECRET='{{ edge_secrets.authelia_oidc_hmac_secret }}'
+          EDGE_LDAP_BIND_PASSWORD='{{ edge_secrets.authelia_ldap_bind_password }}'
+          EDGE_OIDC_JWKS_KEY_B64='{{ edge_secrets.authelia_oidc_jwks_key | b64encode }}'
+          EDGE_SMTP_PASSWORD='{{ sso_smtp.password }}'
+        mode: "0600"
+
+    # The backup reads the database at this path.
+    - name: Lldap environment
+      ansible.builtin.copy:
+        dest: "{{ edge_root }}/lldap/lldap.env"
+        content: |
+          LLDAP_JWT_SECRET='{{ edge_secrets.lldap_jwt_secret }}'
+          LLDAP_KEY_SEED='{{ edge_secrets.lldap_key_seed }}'
+          LLDAP_LDAP_USER_PASS='{{ edge_secrets.lldap_admin_password }}'
+          LLDAP_LDAP_BASE_DN='{{ lldap_base_dn }}'
+          LLDAP_DATABASE_URL='sqlite:///data/users.db?mode=rwc'
+        mode: "0600"
+
+    - name: SMTP CA for Authelia
+      ansible.builtin.copy:
+        dest: "{{ edge_root }}/authelia/config/certs/authelia-smtp-ca.crt"
+        content: "{{ sso_smtp.ca_crt }}"
+        mode: "0644"
+
+    - name: Authelia configuration
+      ansible.builtin.template:
+        src: authelia-config.yml.j2
+        dest: "{{ edge_root }}/authelia/config/configuration.yml"
+        mode: "0644"
+
+# lldap serves LDAPS only while a tenant sets `ldap: true`, and reads this pair once, at start.
+- name: LDAPS for the directory's tenants
+  when: edge_tenant_model.ldaps is not none
+  no_log: true
+  block:
+    - name: LDAPS directory
+      ansible.builtin.file:
+        path: "{{ edge_root }}/lldap/ldaps"
+        state: directory
+        owner: "10001"
+        group: "10001"
+        mode: "0700"
+
+    - name: LDAPS certificate and key
+      ansible.builtin.copy:
+        dest: "{{ edge_root }}/lldap/ldaps/{{ item.file }}"
+        content: "{{ edge_secrets[edge_tenant_model.ldaps.key_names[item.member]] }}"
+        owner: "10001"
+        group: "10001"
+        mode: "{{ item.mode }}"
+      loop:
+        - {file: cert.pem, member: server_crt, mode: "0444"}
+        - {file: key.pem, member: server_key, mode: "0400"}
+
+- name: No LDAPS files without an LDAP tenant
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: ["{{ edge_root }}/lldap/ldaps", "{{ edge_root }}/lldap/ldaps.applied.sha256"]
+  when: edge_tenant_model.ldaps is none
+
+- name: Compose file
+  ansible.builtin.template:
+    src: compose.yml.j2
+    dest: "{{ edge_root }}/compose.yml"
+    mode: "0644"
+
+- name: Build the Caddy image (needed to validate the Caddyfile)
+  ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml build caddy
+  register: _caddy_build
+  changed_when: "'Built' in _caddy_build.stderr or 'naming to' in _caddy_build.stderr"
+  when: not ansible_check_mode
+
+- name: "Would run: Build the Caddy image (needed to validate the Caddyfile)"
+  ansible.builtin.debug:
+    msg: "would run: docker compose -f {{ edge_root }}/compose.yml build caddy"
+  when: ansible_check_mode
+  changed_when: true
+
+- name: Staging VM node, as headscale knows it
+  ansible.builtin.command: "docker compose -f {{ edge_root }}/compose.yml exec -T headscale headscale nodes list -o json"
+  register: _hs_nodes_caddy
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Tailnet addresses of the staging VM
+  ansible.builtin.set_fact:
+    staging_vm_ips: >-
+      {{ (_hs_nodes_caddy.stdout if _hs_nodes_caddy.rc == 0 and _hs_nodes_caddy.stdout | length > 0 else '[]') | from_json
+         | selectattr('given_name', 'equalto', staging_tailnet_host.split('.')[0])
+         | map(attribute='ip_addresses') | first | default([]) }}
+
+- name: Say why Caddy cannot isolate the staging VM yet
+  ansible.builtin.debug:
+    msg: >-
+      {{ staging_tailnet_host.split('.')[0] }} is not a registered tailnet node (or headscale is not up yet):
+      the edge has no staging-VM deny rule until it joins and deploy runs again
+  when: staging_vm_ips | length == 0
+
+- name: Caddyfile
+  ansible.builtin.template:
+    src: Caddyfile.j2
+    dest: "{{ edge_root }}/caddyfile/Caddyfile"
+    mode: "0644"
+    validate: >-
+      docker run --rm --network none -e DESEC_TOKEN=validate -v %s:/etc/caddy/Caddyfile:ro
+      edge-caddy:{{ caddy_version }}-{{ caddy_ratelimit_commit[:12] }} caddy validate --config /etc/caddy/Caddyfile
+  notify: Reload caddy
+
+- name: Remove the Caddyfile from its old single-file mount location
+  ansible.builtin.file:
+    path: "{{ edge_root }}/caddy/Caddyfile"
+    state: absent
+
+# ---------- Compose ----------
+- name: Images of the existing SSO containers
+  ansible.builtin.shell: |
+    set -o pipefail
+    for s in authelia lldap; do
+      id=$(docker ps -aq --filter label=com.docker.compose.project=edge --filter label=com.docker.compose.service="$s" \
+        --filter label=com.docker.compose.oneoff=False)
+      [ -z "$id" ] || echo "$s $(docker inspect --format '{{ '{{' }}.Config.Image{{ '}}' }}' "$id")"
+    done
+  args:
+    executable: /bin/bash
+  register: _sso_images
+  changed_when: false
+  check_mode: false
+
+# Both migrate their databases on start, and rollback is a restore.
+- name: Back up, then stop Authelia, before an Authelia or lldap digest change
+  when: _sso_images.stdout_lines | reject('in', ['authelia ' ~ authelia_image, 'lldap ' ~ lldap_image]) | list | length > 0
+  block:
+    - name: Back up before the digest change  # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl start edge-backup.service
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: "Would run: Back up before the digest change"
+      ansible.builtin.debug:
+        msg: "would run: systemctl start edge-backup.service"
+      when: ansible_check_mode
+      changed_when: true
+
+    - name: Stop Authelia before the digest change
+      ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml stop authelia
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: "Would run: Stop Authelia before the digest change"
+      ansible.builtin.debug:
+        msg: "would run: docker compose -f {{ edge_root }}/compose.yml stop authelia"
+      when: ansible_check_mode
+      changed_when: true
+
+# A fresh named volume is root-owned; Authelia and lldap run as uid 10001 on a read-only root.
+- name: Create the SSO containers and their volumes
+  ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml create --no-recreate lldap authelia
+  changed_when: true
+  when: not ansible_check_mode
+
+- name: "Would run: Create the SSO containers and their volumes"
+  ansible.builtin.debug:
+    msg: "would run: docker compose -f {{ edge_root }}/compose.yml create --no-recreate lldap authelia"
+  when: ansible_check_mode
+  changed_when: true
+
+- name: SSO volumes belong to uid 10001
+  ansible.builtin.file:
+    path: "/var/lib/docker/volumes/edge_{{ item }}/_data"
+    state: directory
+    owner: "10001"
+    group: "10001"
+    mode: "0700"
+  loop: [authelia-data, lldap-data]
+
+- name: PyYAML for the SSO sync (pinned)
+  ansible.builtin.apt:
+    name: "python3-yaml={{ python3_yaml_package_version }}"
+    allow_downgrade: true
+
+- name: Hold PyYAML
+  ansible.builtin.dpkg_selections:
+    name: python3-yaml
+    selection: hold
+
+# Authelia exits at start until its bind account exists.
+- name: Start lldap first
+  ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml up -d --wait lldap
+  changed_when: true
+  when: not ansible_check_mode
+
+- name: "Would run: Start lldap first"
+  ansible.builtin.debug:
+    msg: "would run: docker compose -f {{ edge_root }}/compose.yml up -d --wait lldap"
+  when: ansible_check_mode
+  changed_when: true
+
+- name: SSO sync script
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../scripts/sso_sync.py"
+    dest: /usr/local/sbin/edge-sso-sync
+    owner: root
+    group: root
+    mode: "0750"
+
+# On a failing task no_log hides everything, so the script never fails here: the summary prints, then the play stops.
+# Secrets on stdin: environment: lands on sudo's command line.
+- name: Ensure lldap's SSO groups, its sso-sub attribute and Authelia's bind account
+  ansible.builtin.command:
+    argv: >-
+      {{ ['python3', '/usr/local/sbin/edge-sso-sync', 'ensure', '--lldap-url', 'http://127.0.0.1:' ~ lldap_ui_port,
+          '--compose', edge_root ~ '/compose.yml', '--groups'] + sso_groups + edge_tenant_model.sso_groups
+         + edge_tenant_model.role_groups | map(attribute='name') | list + edge_tenant_model.ldap_groups
+         + ['--bind-user', authelia_ldap_bind_user, '--bind-email', authelia_ldap_bind_email,
+            '--ldap-prefix', edge_tenant_model.ldap_account_prefix, '--ldap-domain', edge_tenant_model.ldap_marker_domain] }}
+    stdin: >-
+      {{ {'admin_password': edge_secrets.lldap_admin_password, 'bind_password': edge_secrets.authelia_ldap_bind_password,
+          'ldap_accounts': dict(edge_tenant_model.ldap_accounts | map(attribute='name')
+                                | zip(edge_tenant_model.ldap_accounts | map(attribute='key') | map('extract', edge_secrets)))} | to_json }}
+  register: _sso_ensure
+  changed_when: true
+  failed_when: false
+  no_log: true
+  when: not ansible_check_mode
+
+- name: "Would run: Ensure lldap's SSO groups, its sso-sub attribute and Authelia's bind account"
+  ansible.builtin.debug:
+    msg: "would run: edge-sso-sync ensure (groups, the sso-sub attribute, the bind account)"
+  when: ansible_check_mode
+  changed_when: true
+
+- name: Lldap ensure summary
+  ansible.builtin.debug:
+    msg: "{{ _sso_ensure.stdout_lines | default([]) + _sso_ensure.stderr_lines | default([]) }}"
+
+- name: Stop on a failed lldap ensure
+  ansible.builtin.fail:
+    msg: "sso_sync.py ensure exited {{ _sso_ensure.rc | default('without running') }}: see the summary above"
+  when: _sso_ensure.rc | default(1) != 0 and not ansible_check_mode
+
+- name: Reconcile each sub between Authelia and lldap
+  ansible.builtin.command:
+    argv: [python3, /usr/local/sbin/edge-sso-sync, reconcile, --lldap-url, "http://127.0.0.1:{{ lldap_ui_port }}",
+           --compose, "{{ edge_root }}/compose.yml"]
+    stdin: "{{ {'admin_password': edge_secrets.lldap_admin_password} | to_json }}"
+  register: _sso_reconcile
+  changed_when: >-
+    _sso_reconcile.rc | default(1) == 0 and
+    ((_sso_reconcile.stdout | from_json).copied_to_lldap + (_sso_reconcile.stdout | from_json).added_to_authelia) | length > 0
+  failed_when: false
+  no_log: true
+  when: not ansible_check_mode
+
+- name: "Would run: Reconcile each sub between Authelia and lldap"
+  ansible.builtin.debug:
+    msg: "would run: edge-sso-sync reconcile"
+  when: ansible_check_mode
+  changed_when: true
+
+- name: Sub reconcile summary
+  ansible.builtin.debug:
+    msg: "{{ _sso_reconcile.stdout_lines | default([]) + _sso_reconcile.stderr_lines | default([]) }}"
+
+- name: Stop on a failed sub reconcile
+  ansible.builtin.fail:
+    msg: "sso_sync.py reconcile exited {{ _sso_reconcile.rc | default('without running') }}: see the summary above"
+  when: _sso_reconcile.rc | default(1) != 0 and not ansible_check_mode
+
+- name: Start the stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ edge_root }}"
+    build: never
+    pull: missing
+    remove_orphans: true
+    wait: true
+    wait_timeout: 300
+
+- name: Flush handlers so config changes apply before verification
+  ansible.builtin.meta: flush_handlers
+
+# Authelia reads a bind-mounted file, which compose does not track; a failed play must not strand the change.
+- name: Authelia configuration, on disk and as applied
+  ansible.builtin.shell: |
+    set -o pipefail
+    cat {{ edge_root }}/authelia/config/configuration.yml {{ edge_root }}/authelia/config/certs/authelia-smtp-ca.crt | sha256sum | cut -d' ' -f1
+    cat {{ edge_root }}/authelia/config.applied.sha256 2>/dev/null || echo none
+  args:
+    executable: /bin/bash
+  register: _authelia_config_hash
+  changed_when: false
+  check_mode: false
+
+- name: Restart Authelia on a configuration change
+  when: _authelia_config_hash.stdout_lines[0] != _authelia_config_hash.stdout_lines[1]
+  block:
+    - name: Restart Authelia
+      ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml restart authelia
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: "Would run: Restart Authelia"
+      ansible.builtin.debug:
+        msg: "would run: docker compose -f {{ edge_root }}/compose.yml restart authelia"
+      when: ansible_check_mode
+      changed_when: true
+
+    - name: Authelia answers after the restart  # noqa: command-instead-of-module
+      ansible.builtin.command: curl -fsS --max-time 5 http://127.0.0.1:{{ authelia_port }}/api/health
+      register: _authelia_health
+      until: _authelia_health.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Record the applied Authelia configuration
+      ansible.builtin.copy:
+        dest: "{{ edge_root }}/authelia/config.applied.sha256"
+        content: "{{ _authelia_config_hash.stdout_lines[0] }}\n"
+        mode: "0644"
+
+# A bind-mounted pair: the same hash-compare restart as Authelia's configuration, never a handler.
+- name: LDAPS certificate, on disk and as applied
+  ansible.builtin.shell: |
+    set -o pipefail
+    { cat {{ edge_root }}/lldap/ldaps/cert.pem {{ edge_root }}/lldap/ldaps/key.pem 2>/dev/null || true; } | sha256sum | cut -d' ' -f1
+    cat {{ edge_root }}/lldap/ldaps.applied.sha256 2>/dev/null || echo none
+  args:
+    executable: /bin/bash
+  register: _ldaps_hash
+  changed_when: false
+  check_mode: false
+  when: edge_tenant_model.ldaps is not none
+
+- name: Restart lldap on an LDAPS certificate change
+  when: edge_tenant_model.ldaps is not none and _ldaps_hash.stdout_lines[0] != _ldaps_hash.stdout_lines[1]
+  block:
+    - name: Restart lldap
+      ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml restart lldap
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: "Would run: Restart lldap"
+      ansible.builtin.debug:
+        msg: "would run: docker compose -f {{ edge_root }}/compose.yml restart lldap"
+      when: ansible_check_mode
+      changed_when: true
+
+    - name: Lldap answers after the restart  # noqa: command-instead-of-module
+      ansible.builtin.command: curl -fsS --max-time 5 http://127.0.0.1:{{ lldap_ui_port }}/health
+      register: _lldap_health
+      until: _lldap_health.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Record the applied LDAPS certificate
+      ansible.builtin.copy:
+        dest: "{{ edge_root }}/lldap/ldaps.applied.sha256"
+        content: "{{ _ldaps_hash.stdout_lines[0] }}\n"
+        mode: "0644"
+
+- name: Does the running Caddy read the Caddyfile on disk?
+  ansible.builtin.shell: |
+    set -o pipefail
+    [ "$(docker compose -f {{ edge_root }}/compose.yml exec -T caddy sha256sum /etc/caddy/Caddyfile | cut -d' ' -f1)" \
+      = "$(sha256sum {{ edge_root }}/caddyfile/Caddyfile | cut -d' ' -f1)" ]
+  args:
+    executable: /bin/bash
+  register: _caddy_file
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Restart Caddy that still reads a stale Caddyfile inode
+  when: _caddy_file.rc != 0
+  block:
+    - name: Restart Caddy
+      ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml restart caddy
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: "Would run: Restart Caddy"
+      ansible.builtin.debug:
+        msg: "would run: docker compose -f {{ edge_root }}/compose.yml restart caddy"
+      when: ansible_check_mode
+      changed_when: true
+
+    - name: Caddy now reads the Caddyfile on disk
+      ansible.builtin.shell: |
+        set -o pipefail
+        [ "$(docker compose -f {{ edge_root }}/compose.yml exec -T caddy sha256sum /etc/caddy/Caddyfile | cut -d' ' -f1)" \
+          = "$(sha256sum {{ edge_root }}/caddyfile/Caddyfile | cut -d' ' -f1)" ]
+      args:
+        executable: /bin/bash
+      register: _caddy_file_again
+      until: _caddy_file_again.rc == 0
+      retries: 10
+      delay: 3
+      changed_when: false
+      when: not ansible_check_mode
+
+- name: Headscale users
+  ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml exec -T headscale headscale users list -o json
+  register: _hs_users
+  changed_when: false
+  check_mode: false
+
+- name: Create missing headscale users
+  ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml exec -T headscale headscale users create {{ item }}
+  loop: "{{ headscale_users | difference(_hs_users.stdout | from_json | map(attribute='name') | list) }}"
+  changed_when: true
+  when: not ansible_check_mode
+
+- name: "Would run: Create missing headscale users"
+  ansible.builtin.debug:
+    msg: "would run: docker compose -f {{ edge_root }}/compose.yml exec -T headscale headscale users create {{ item }}"
+  loop: "{{ headscale_users | difference(_hs_users.stdout | from_json | map(attribute='name') | list) }}"
+  when: ansible_check_mode
+  changed_when: true
+
+- name: Publicly trusted certificates for every site, with ACME diagnostics on failure
+  vars:
+    # One SNI per certificate Caddy manages; the wildcards (*.{{ public_zone }}, *.{{ private_zone }}) through one name each.
+    _cert_check: >-
+      {{ playbook_dir }}/../scripts/tls-check.py {{ headscale_hostname }} {{ edge_sites | map(attribute='hostname') | join(' ') }}
+      {{ status_private_hostname }}{% for h in edge_tenant_model.routes | selectattr('zone', 'equalto', 'public') | map(attribute='hostname')
+      | reject('in', edge_sites | map(attribute='hostname') | list) | unique %} {{ h }}{% endfor %}
+  block:
+    - name: Probe the certificates
+      ansible.builtin.script:
+        cmd: "{{ _cert_check }}"
+        executable: python3
+      register: _cert_probe
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Certificate probe result
+      ansible.builtin.debug:
+        var: _cert_probe.stdout_lines
+      when: _cert_probe.rc != 0
+
+    # A reload keeps ACME retry jobs already in backoff, still on the old TLS settings; a restart drops them.
+    # Only done while some site has no certificate, i.e. while that site is already down.
+    - name: Restart Caddy to restart issuance
+      ansible.builtin.command: docker compose -f {{ edge_root }}/compose.yml restart caddy
+      when: _cert_probe.rc != 0 and not ansible_check_mode
+      changed_when: true
+
+    - name: "Would run: Restart Caddy to restart issuance"
+      ansible.builtin.debug:
+        msg: "would run: docker compose -f {{ edge_root }}/compose.yml restart caddy"
+      when: _cert_probe.rc != 0 and ansible_check_mode
+      changed_when: true
+
+    # The retry budget (~15 min) must outlast Caddy's DNS-01 propagation_delay + propagation_timeout.
+    - name: Every site presents a publicly trusted certificate
+      ansible.builtin.script:
+        cmd: "{{ _cert_check }}"
+        executable: python3
+      register: _certs
+      until: _certs.rc == 0
+      retries: 80
+      delay: 10
+      changed_when: false
+      check_mode: false
+
+    - name: Certificates
+      ansible.builtin.debug:
+        var: _certs.stdout_lines
+
+    # curl, not uri: --resolve pins the connection to this host while still validating the public certificate.
+    - name: Headscale answers over HTTPS  # noqa: command-instead-of-module
+      ansible.builtin.command: >-
+        curl -fsS --max-time 10 --retry 6 --retry-delay 5 --retry-all-errors
+        --resolve {{ headscale_hostname }}:443:127.0.0.1 https://{{ headscale_hostname }}/health
+      register: _hs_health
+      changed_when: false
+      check_mode: false
+  rescue:
+    # deSEC accepts the ACME token only from allow-listed source addresses; these are the ones it sees.
+    - name: Egress addresses as seen from outside  # noqa: command-instead-of-module
+      ansible.builtin.shell: |
+        echo "ipv4: $(curl -4 -fsS --max-time 10 https://api.ipify.org || echo none)"
+        echo "ipv6: $(curl -6 -fsS --max-time 10 https://api64.ipify.org || echo none)"
+      register: _egress
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Unfiltered on purpose: two failed deploys printed nothing through a grep, so show what the commands return.
+    - name: Caddy TLS/ACME log lines
+      ansible.builtin.shell: |
+        set -o pipefail
+        c="docker compose -f {{ edge_root }}/compose.yml"
+        echo "## caddy container"; $c ps --format '{{ '{{' }}.Name{{ '}}' }} {{ '{{' }}.State{{ '}}' }} {{ '{{' }}.Status{{ '}}' }}' caddy 2>&1
+        echo "## names in the loaded TLS automation policies"
+        curl -fsS --max-time 5 http://localhost:2019/config/apps/tls/automation/policies 2>&1 \
+          | python3 -c 'import json,sys; [print(" ", p.get("subjects")) for p in json.load(sys.stdin)]' 2>&1
+        echo "## caddy log, last 30 min: $($c logs --no-color --since 30m caddy 2>&1 | wc -l) lines; ACME-related:"
+        $c logs --no-color --since 30m caddy 2>&1 | grep -iE 'acme|challenge|desec|certificate|obtain|solv|error' | tail -n 40
+        echo "## caddy log, last 25 lines unfiltered"; $c logs --no-color --tail 25 caddy 2>&1
+      args:
+        executable: /bin/bash
+      register: _caddy_acme_log
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Fail with the evidence
+      ansible.builtin.fail:
+        msg: "{{ (_certs.stdout_lines | default(_cert_probe.stdout_lines | default(['certificate check did not run'])))
+                 + _egress.stdout_lines + _caddy_acme_log.stdout_lines }}"
+
+- name: The portal answers on its public name  # noqa: command-instead-of-module
+  ansible.builtin.command: >-
+    curl -fsS --max-time 10 --retry 6 --retry-delay 5 --retry-all-errors
+    --resolve {{ authelia_public_hostname }}:443:127.0.0.1 https://{{ authelia_public_hostname }}/api/health
+  changed_when: false
+  check_mode: false
+
+- name: The portal's discovery names its public issuer exactly  # noqa: command-instead-of-module
+  ansible.builtin.command: >-
+    curl -fsS --max-time 10 --retry 6 --retry-delay 5 --retry-all-errors
+    --resolve {{ authelia_public_hostname }}:443:127.0.0.1 https://{{ authelia_public_hostname }}/.well-known/openid-configuration
+  register: _authelia_discovery
+  changed_when: false
+  check_mode: false
+  failed_when: _authelia_discovery.rc != 0 or (_authelia_discovery.stdout | from_json).issuer != 'https://' ~ authelia_public_hostname
+
+- name: Show health
+  ansible.builtin.debug:
+    msg: "{{ _hs_health.stdout }}"
