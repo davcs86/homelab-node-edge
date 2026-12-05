@@ -1,0 +1,81 @@
+"""The owner's instance directory and the paths inside it: EDGE_INSTANCE_DIR, default `instance`, relative to the repo root.
+The only place they are spelled, with scripts/instance.sh (shell) and playbooks/group_vars/all/instance.yml (Ansible)."""
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT = "instance"  # the instance directory when EDGE_INSTANCE_DIR is unset or empty
+
+
+def instance_dir() -> Path:
+    return (ROOT / (os.environ.get("EDGE_INSTANCE_DIR") or DEFAULT)).resolve()
+
+
+def inventory_dir(inst: Path | None = None) -> Path:
+    return (inst or instance_dir()) / "inventory"
+
+
+def inventory_file(inst: Path | None = None) -> Path:
+    return inventory_dir(inst) / "hosts.yml"
+
+
+def vars_dir(inst: Path | None = None) -> Path:
+    return inventory_dir(inst) / "group_vars" / "all"
+
+
+def secrets_dir(inst: Path | None = None) -> Path:
+    return (inst or instance_dir()) / "secrets"
+
+
+def secret_files(inst: Path | None = None) -> list[Path]:
+    """The core's SOPS files: platform.sops.yaml and home.sops.yaml once split, else the one edge.sops.yaml (the split removes it)."""
+    d = secrets_dir(inst)
+    split, old = [f for f in (d / "platform.sops.yaml", d / "home.sops.yaml") if f.is_file()], d / "edge.sops.yaml"
+    if split and old.is_file():
+        raise SystemExit(f"{d} holds both layouts: edge.sops.yaml and the split files; the split removes the old one")
+    return split or [old]
+
+
+def tenant_secret_files(inst: Path | None = None) -> dict[str, Path]:
+    """Each tenant's own SOPS file by tenant name (secrets/tenants/<name>.sops.yaml); none before the split."""
+    d = secrets_dir(inst) / "tenants"
+    return {f.name.removesuffix(".sops.yaml"): f for f in sorted(d.glob("*.sops.yaml"))} if d.is_dir() else {}
+
+
+def sops_config(inst: Path | None = None) -> Path:
+    return (inst or instance_dir()) / ".sops.yaml"
+
+
+def tenants_dir(inst: Path | None = None) -> Path:
+    return (inst or instance_dir()) / "tenants"
+
+
+def registry_file(inst: Path | None = None) -> Path:
+    return tenants_dir(inst) / "registry.yml"
+
+
+def policy_file(inst: Path | None = None) -> Path:
+    return (inst or instance_dir()) / "policy" / "policy.hujson"
+
+
+def core_versions() -> Path:
+    return ROOT / "versions.yml"
+
+
+def tenant_versions(inst: Path | None = None) -> Path:
+    return vars_dir(inst) / "tenant-versions.yml"
+
+
+def tenant_versions_doc(inst: Path | None = None) -> Path:
+    return (inst or instance_dir()) / "docs" / "tenant-versions.md"
+
+
+def extra_vars_file() -> Path | None:
+    """EDGE_EXTRA_VARS, relative to the repo root: a vars file the platform's tests layer over the inventory's."""
+    name = os.environ.get("EDGE_EXTRA_VARS")
+    return (ROOT / name).resolve() if name else None
+
+
+def edge_vars_files(inst: Path | None = None) -> list[Path]:
+    """What the edge play sees as variables: the core pins, the inventory's group `all` in name order, the test overlay, the registry."""
+    return [core_versions(), *sorted(vars_dir(inst).glob("*.yml")), *filter(None, [extra_vars_file()]), registry_file(inst)]

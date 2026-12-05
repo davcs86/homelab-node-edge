@@ -1,0 +1,474 @@
+# {{ ansible_managed }}
+# The only reverse proxy on the edge. Internet-facing: headscale and the *.{{ public_zone }} sites; *.{{ private_zone }} is tailnet-only.
+{
+	email {{ acme_email }}
+{% if acme_ca_url | default('') %}
+	acme_ca {{ acme_ca_url }}
+{% endif %}
+	admin localhost:2019
+	servers {
+		# UDP/443 is closed at the cloud firewall, so do not advertise HTTP/3.
+		protocols h1 h2
+	}
+	log default {
+		output stderr
+		format json
+		level INFO
+		exclude http.log.error.private_zone http.log.error.public_zone http.handlers.reverse_proxy
+	}
+	# These log the full request, whose query, Referer and /invite/, /reset/ paths carry tokens; reverse_proxy is not per host.
+	log redacted_requests {
+		output stderr
+		format filter {
+			request>uri regexp ^(/(?:invite|reset)/)[^?]*|\?.* ${1}
+			request>headers>Referer delete
+			wrap json
+		}
+		level INFO
+		include http.log.error.private_zone http.log.error.public_zone http.handlers.reverse_proxy
+	}
+}
+
+# DNS-01 through the deSEC-delegated {{ acme_zone }} zone; Cloudflare holds CNAMEs _acme-challenge.<name> -> <label>.{{ acme_zone }}.
+(acme) {
+{% if caddy_test_mode | default(false) %}
+	tls internal
+{% else %}
+	tls {
+		dns desec {
+			token {env.DESEC_TOKEN}
+		}
+		dns_challenge_override_domain {args[0]}
+		# deSEC's anycast nodes converge after Caddy's own check passes; an early multi-perspective lookup
+		# returns NXDOMAIN, which resolvers then cache for the zone's negative TTL (300s) and every retry fails.
+		propagation_delay 2m
+		propagation_timeout 10m
+	}
+{% endif %}
+}
+
+(access_log) {
+	log {
+		output file /var/log/caddy/{args[0]}.access.log {
+			roll_size 50MiB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		format filter {
+			# OAuth parameters are single-use but still credentials while in flight.
+			request>uri query {
+				delete code
+				delete state
+				delete txn
+				delete agent_cb
+				delete code_verifier
+			}
+			wrap json
+		}
+	}
+}
+
+# Must be the first handle in its scope: `handle` blocks with non-path matchers run in written order.
+(tailnet_only) {
+	@outside_tailnet not remote_ip {{ tailnet_v4_prefix }} {{ tailnet_v6_prefix }}
+	handle @outside_tailnet {
+		abort
+	}
+}
+
+# Tailnet grants are per port, so staging may reach 443; Caddy keeps it off every 443 name but the *.private ingest.
+# Import it before any handle the staging VM must not reach.
+(deny_staging_vm) {
+{% if staging_vm_ips | length > 0 %}
+	@staging_vm remote_ip {{ staging_vm_ips | join(' ') }}
+	handle @staging_vm {
+		abort
+	}
+{% else %}
+	# No staging VM registered with headscale yet (see the deploy output).
+{% endif %}
+}
+
+# The portal's session cookie covers all of {{ public_zone }}; no app upstream may receive it, in any position.
+(app_ui) {
+	reverse_proxy {args[0]}:{{ app_ui_port }} {
+		header_up Cookie "^(\s*authelia_session=[^;]*(;\s*|$))+|;\s*authelia_session=[^;]*" ""
+		transport http {
+			resolvers 100.100.100.100
+		}
+	}
+}
+
+# The agent's routes are root-relative; DO App Platform stripped /agent too.
+(agent) {
+	uri strip_prefix /agent
+	reverse_proxy {args[0]}:{{ app_agent_port }} {
+		header_up Cookie "^(\s*authelia_session=[^;]*(;\s*|$))+|;\s*authelia_session=[^;]*" ""
+		flush_interval -1
+		transport http {
+			resolvers 100.100.100.100
+		}
+	}
+}
+
+# Internet-facing routes shared by every `app` site: per-IP rate limits, body caps, MCP + OAuth + login.
+# args: upstream host, site label (zone names are global, so each site needs its own).
+(public_routes) {
+	rate_limit {
+		zone {args[1]}_general {
+			key {remote_host}
+			window {{ ratelimit.general.window }}
+			events {{ ratelimit.general.events }}
+			ipv6_prefix 64
+		}
+		zone {args[1]}_mcp {
+			match {
+				path /agent /agent/
+			}
+			key {remote_host}
+			window {{ ratelimit.mcp.window }}
+			events {{ ratelimit.mcp.events }}
+			ipv6_prefix 64
+		}
+		zone {args[1]}_oauth {
+			match {
+				path /agent/oauth/authorize /agent/oauth/callback /agent/oauth/token
+			}
+			key {remote_host}
+			window {{ ratelimit.oauth.window }}
+			events {{ ratelimit.oauth.events }}
+			ipv6_prefix 64
+		}
+		zone {args[1]}_register {
+			match {
+				path /agent/oauth/register
+			}
+			key {remote_host}
+			window {{ ratelimit.register.window }}
+			events {{ ratelimit.register.events }}
+			ipv6_prefix 64
+		}
+		# Password POSTs (login, Link SSO confirm) have no lockout or MFA upstream; these two zones are the only brute-force control.
+		zone {args[1]}_login {
+			match {
+				method POST
+				path /api/auth/login /accounts/api/sso/confirm
+			}
+			key {remote_host}
+			window {{ ratelimit.login.window }}
+			events {{ ratelimit.login.events }}
+			ipv6_prefix 64
+		}
+		zone {args[1]}_login_hourly {
+			match {
+				method POST
+				path /api/auth/login /accounts/api/sso/confirm
+			}
+			key {remote_host}
+			window {{ ratelimit.login_hourly.window }}
+			events {{ ratelimit.login_hourly.events }}
+			ipv6_prefix 64
+		}
+	}
+
+	# TODO(verify): restrict the MCP + token endpoints to Anthropic's egress ranges once published
+	# (sketch in docs/decisions.md).
+
+	@mcp path /agent /agent/
+	handle @mcp {
+		request_body {
+			max_size {{ body_limits.mcp }}
+		}
+		import agent {args[0]}
+	}
+
+	@agent_meta path /agent/.well-known/oauth-protected-resource /agent/.well-known/oauth-authorization-server
+	handle @agent_meta {
+		import agent {args[0]}
+	}
+
+	@agent_register path /agent/oauth/register
+	handle @agent_register {
+		request_body {
+			max_size {{ body_limits.register }}
+		}
+		import agent {args[0]}
+	}
+
+	@agent_oauth path /agent/oauth/authorize /agent/oauth/callback /agent/oauth/token
+	handle @agent_oauth {
+		request_body {
+			max_size {{ body_limits.default }}
+		}
+		import agent {args[0]}
+	}
+
+	@root_meta path /.well-known/oauth-protected-resource/agent /.well-known/oauth-authorization-server/agent
+	handle @root_meta {
+		import app_ui {args[0]}
+	}
+
+	@login_page {
+		method GET HEAD
+		path /auth/oauth-login
+	}
+	handle @login_page {
+		import app_ui {args[0]}
+	}
+
+	@login_api {
+		method POST
+		path /api/auth/login
+	}
+	handle @login_api {
+		request_body {
+			max_size {{ body_limits.login }}
+		}
+		import app_ui {args[0]}
+	}
+
+	@ui_health {
+		method GET HEAD
+		path /trader/api/health
+	}
+	handle @ui_health {
+		import app_ui {args[0]}
+	}
+
+	@assets {
+		method GET HEAD
+		path /_next/static/* /sw.js /manifest.webmanifest /icon-192.png /icon-512.png /icon-512-maskable.png /icon.svg
+	}
+	handle @assets {
+		import app_ui {args[0]}
+	}
+}
+
+{{ headscale_hostname }} {
+	import acme hs.{{ acme_zone }}
+	import access_log headscale
+	import deny_staging_vm
+
+	# headscale's HTTP API needs an API key, but it has no reason to be reachable from the internet.
+	@admin_api path /api/* /swagger*
+	handle @admin_api {
+		import tailnet_only
+		reverse_proxy 127.0.0.1:8080
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+}
+
+{% macro app_body(site) %}
+	import deny_staging_vm
+
+{% if site.ui_public | default(false) %}
+	# Internet: the whole UI plus the MCP/OAuth set from public_routes. Other /agent paths (incl. the unauthenticated /api/tools) stay tailnet-only.
+	handle {
+		import public_routes {{ site.upstream }} {{ site.name }}
+
+		@agent_rest path /agent /agent/*
+		handle @agent_rest {
+			respond "Not Found" 404
+		}
+		handle {
+			import app_ui {{ site.upstream }}
+		}
+	}
+{% else %}
+	# Internet: MCP endpoint + Claude.ai OAuth login only. Everything else is 404.
+	handle {
+		import public_routes {{ site.upstream }} {{ site.name }}
+
+		handle {
+			respond "Not Found" 404
+		}
+	}
+{% endif %}
+{% endmacro %}
+{% macro tenant_upstream(r) %}
+{% if r.general_zone or r.rate_limits %}
+	rate_limit {
+{% if r.general_zone %}
+		zone {{ r.general_zone }} {
+			key {remote_host}
+			window {{ ratelimit.general.window }}
+			events {{ ratelimit.general.events }}
+			ipv6_prefix 64
+		}
+{% endif %}
+{% for z in r.rate_limits %}
+		zone {{ z.zone }} {
+{% if z.methods or z.paths %}
+			match {
+{% if z.methods %}
+				method {{ z.methods | join(' ') }}
+{% endif %}
+{% if z.paths %}
+				path {{ z.paths | join(' ') }}
+{% endif %}
+			}
+{% endif %}
+			key {remote_host}
+			window {{ ratelimit[z.like].window }}
+			events {{ ratelimit[z.like].events }}
+			ipv6_prefix 64
+		}
+{% endfor %}
+	}
+{% endif %}
+{% if r.body_limit %}
+	request_body {
+		max_size {{ r.body_limit }}
+	}
+{% endif %}
+{% if r.kind == 'mcp' or r.strip_sso_cookie or r.flush %}
+	reverse_proxy 127.0.0.1:{{ r.host_port }} {
+{% if r.kind == 'mcp' or r.strip_sso_cookie %}
+		header_up Cookie "^(\s*authelia_session=[^;]*(;\s*|$))+|;\s*authelia_session=[^;]*" ""
+{% endif %}
+{% if r.flush %}
+		flush_interval -1
+{% endif %}
+	}
+{% else %}
+	reverse_proxy 127.0.0.1:{{ r.host_port }}
+{% endif %}
+{% endmacro %}
+{% macro tenant_route(r) %}
+{% set matcher = 'tenant_' ~ (r.tenant ~ '_' ~ r.name) | replace('-', '_') %}
+	@{{ matcher }} host {{ r.hostname }}
+	handle @{{ matcher }} {
+{% if r.zone == 'public' and r.staging_vm == 'deny' %}
+		import deny_staging_vm
+{% endif %}
+{% if r.kind == 'mcp' %}
+		@mcp path {{ r.path }} /.well-known/oauth-protected-resource{{ r.path }}
+		handle @mcp {
+{{ tenant_upstream(r) | indent(width='\t\t', first=true) }}		}
+		handle {
+			respond "Not Found" 404
+		}
+{% else %}
+{{ tenant_upstream(r) | indent(width='\t', first=true) }}{% endif %}
+	}
+
+{% endmacro %}
+# One certificate for every `zone: public` entry of edge_sites; any other name under the zone is 404.
+*.{{ public_zone }} {
+	import acme public.{{ acme_zone }}
+
+	# The portal's reset links and the apps' OAuth flows carry credentials in the query (and so do Referer and redirects).
+	# Per-host loggers match the exact lowercase name only, so the whole zone drops all three.
+	log public_zone {
+		output file /var/log/caddy/public.access.log {
+			roll_size 50MiB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		format filter {
+			request>uri regexp ^(/(?:invite|reset)/)[^?]*|\?.* ${1}
+			request>headers>Referer delete
+			resp_headers>Location delete
+			wrap json
+		}
+	}
+
+	# Keep Host unchanged (Authelia answers 400 for any other) and admit the staging VM: it is an OIDC client of the portal.
+	@authelia host {{ authelia_public_hostname }}
+	handle @authelia {
+		rate_limit {
+			zone authelia_login {
+				match {
+					method POST
+					path /api/firstfactor /api/firstfactor/* /api/secondfactor/* /api/reset-password /api/reset-password/* /api/user/session/elevation /api/user/session/elevation/*
+				}
+				key {remote_host}
+				window {{ ratelimit.authelia_login.window }}
+				events {{ ratelimit.authelia_login.events }}
+				ipv6_prefix 64
+			}
+			zone authelia_backchannel {
+				match {
+					path /.well-known/openid-configuration /.well-known/oauth-authorization-server /jwks.json /api/oidc/token /api/oidc/revocation
+				}
+				key {remote_host}
+				window {{ ratelimit.authelia_backchannel.window }}
+				events {{ ratelimit.authelia_backchannel.events }}
+				ipv6_prefix 64
+			}
+			zone authelia_general {
+				key {remote_host}
+				window {{ ratelimit.general.window }}
+				events {{ ratelimit.general.events }}
+				ipv6_prefix 64
+			}
+		}
+		reverse_proxy 127.0.0.1:{{ authelia_port }}
+	}
+
+{% for r in edge_tenant_model.routes if r.zone == 'public' %}
+{{ tenant_route(r) }}{% endfor %}
+{% for site in edge_sites if site.zone | default('') == 'public' %}
+	@site_{{ site.name | replace('-', '_') }} host {{ site.hostname }}
+	handle @site_{{ site.name | replace('-', '_') }} {
+{{ app_body(site) | indent(width='\t', first=true) }}	}
+
+{% endfor %}
+	handle {
+		respond "Not Found" 404
+	}
+}
+
+# Tailnet-only; the zone has no public DNS records, tailnet clients resolve it through headscale.
+*.{{ private_zone }} {
+	import acme private.{{ acme_zone }}
+	import tailnet_only
+
+	# Must stay between tailnet_only and deny_staging_vm: these routes are the only names here the staging VM may reach.
+{% for r in edge_tenant_model.routes if r.zone == 'private' and r.staging_vm == 'allow' %}
+{{ tenant_route(r) }}{% endfor %}
+	import deny_staging_vm
+
+	# Queries here carry recipient addresses, ntfy credentials and webhook tokens (and so do Referer and redirects).
+	# Per-host loggers match the exact lowercase name only, so the whole zone drops all three.
+	log private_zone {
+		output file /var/log/caddy/private.access.log {
+			roll_size 50MiB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		format filter {
+			request>uri regexp \?.* ""
+			request>headers>Referer delete
+			resp_headers>Location delete
+			wrap json
+		}
+	}
+	@lldap_ui host {{ lldap_ui_private_hostname }}
+	handle @lldap_ui {
+		reverse_proxy 127.0.0.1:{{ lldap_ui_port }}
+	}
+
+	@status host {{ status_private_hostname }}
+	handle @status {
+		reverse_proxy 127.0.0.1:{{ gatus_port }}
+	}
+
+	@ntfy host {{ ntfy_private_hostname }}
+	handle @ntfy {
+		reverse_proxy 127.0.0.1:2586 {
+			flush_interval -1
+		}
+	}
+
+{% for r in edge_tenant_model.routes if r.zone == 'private' and r.staging_vm == 'deny' %}
+{{ tenant_route(r) }}{% endfor %}
+	handle {
+		respond "Not Found" 404
+	}
+}
