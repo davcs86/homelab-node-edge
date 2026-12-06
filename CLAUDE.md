@@ -44,7 +44,8 @@ public entry point, Gatus, ntfy, twice-daily age backups, a pgBackRest repo. Hum
    the same change: core pins in `versions.yml` (rows in `docs/versions.md`), the database host's in
    `roles/db_host/versions.yml` (`docs/versions.md` § Home), tenant images in the instance's
    `instance/inventory/group_vars/all/tenant-versions.yml` (rows in `instance/docs/tenant-versions.md`).
-5. **Ansible only** — no second IaC tool; the DO API is driven through `uri`.
+5. **Ansible, plus Terraform for Proxmox guests only.** Terraform creates and destroys the Proxmox LXCs and VMs (stage 6);
+   Ansible configures every host, guests included, and drives the DO API through `uri`. No third IaC tool.
 6. **Success is shown, not claimed.** State the check before changing anything, run it (`ci`, `deploy`, `verify`,
    or the playbook), and report its output. A green lint is not a working edge.
 7. **Comments state constraints only, ≤ 2 lines.** How something works or why it got that way goes in the PR
@@ -69,7 +70,7 @@ Read only the row that matches the task.
 | Build or change the DB host (PostgreSQL, TimescaleDB, PgBouncer, pgBackRest) | `docs/runbooks/db-host.md`, `playbooks/db.yml` |
 | Add a workload (tag, grants, shared Postgres, staging route) | `docs/runbooks/onboard-service.md` |
 | Add, change, retire or roll back an edge tenant (manifest, registry entry, the model and its tests) | `docs/runbooks/onboard-service.md` § Edge tenants, then `scripts/tenant_model.py` and `schemas/`; validate the instance with `scripts/check-instance.sh instance`; the platform's tests (`scripts/tenant-manifest-test.py`, `scripts/tenant-stack-test.py`) run on `examples/instance` |
-| Run the platform's tests; the example instance and its test key; validate an instance | `examples/instance/README.md`, `examples/instance/secrets/TEST-KEY.md`, `scripts/check-instance.sh`; every suite needs `EDGE_INSTANCE_DIR=examples/instance` (home-bound tests: `examples/instance-home`) but the one owner-bound exception, `scripts/owner-instance-test.py` (`docs/decisions.md`) |
+| Run the platform's tests; the example instance and its test key; validate an instance | `examples/instance/README.md`, `examples/instance/secrets/TEST-KEY.md`, `scripts/check-instance.sh`; every suite needs `PLATFORM_INSTANCE_DIR=examples/instance` (home-bound tests: `examples/instance-home`) but the one owner-bound exception, `scripts/owner-instance-test.py` (`docs/decisions.md`) |
 | Bumping or adding a pin, including the tenant image digest bumps the `bump-tenants` workflow opens | `docs/versions.md`; a tenant image's rationale: `instance/docs/tenant-versions.md` |
 | Changing a webhooks-mcp port, body cap, `X-Forwarded-For` handling or hostname (cross-repo contracts C1–C9) | `<github-owner>/webhooks-mcp` `docs/contracts.md`, then `instance/tenants/webhooks-mcp/manifest.yml` and its registry entry, then `docs/decisions.md` § Known traps |
 | Deploy, configure or operate commsgun (email/SMS hub) | `instance/docs/runbooks/commsgun.md`, `instance/tenants/commsgun/manifest.yml` and its registry entry |
